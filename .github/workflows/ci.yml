@@ -1,0 +1,125 @@
+name: CI Checks
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ansible-core pyyaml
+
+      - name: Check shell and Python syntax
+        run: |
+          bash -n deploy.sh
+          python -m py_compile wizard.py app/pocketops-probe.py app/pocketops-server.py
+
+      - name: Ansible syntax check against example inventory
+        env:
+          ANSIBLE_CONFIG: ansible.cfg
+        run: |
+          ansible-playbook --syntax-check -i inventory.example.yml ansible/site.yml ansible/verify.yml ansible/cleanup.yml
+
+      - name: Smoke test wizard generation and generated inventory
+        run: |
+          TMP=$(mktemp -d)
+          cat > "$TMP/spec.json" <<'EOF'
+          {
+            "ssh": {"user": "root", "port": 22, "key_file": "~/.ssh/id_ed25519"},
+            "nodes": [
+              {
+                "id": "app-1",
+                "name": "App 1",
+                "ip": "203.0.113.10",
+                "role": "Web",
+                "watched_services": ["nginx", "docker", "fail2ban"],
+                "allowed_restart_services": ["nginx", "docker"],
+                "docker_monitor": true
+              },
+              {
+                "id": "db-1",
+                "name": "DB 1",
+                "ip": "198.51.100.10",
+                "role": "Database",
+                "watched_services": ["postgresql", "fail2ban"],
+                "allowed_restart_services": ["postgresql"],
+                "docker_monitor": false
+              }
+            ],
+            "http_checks": [
+              {"name": "Web", "url": "https://example.com"}
+            ],
+            "pocketops": {
+              "host_node_id": "app-1",
+              "domain": "ops.example.com",
+              "letsencrypt_email": "admin@example.com",
+              "port": 9443,
+              "retention_days": 3,
+              "telegram_enabled": false,
+              "telegram_bot_token": "",
+              "telegram_chat_id": ""
+            }
+          }
+          EOF
+          python wizard.py --from-json "$TMP/spec.json" --output-dir "$TMP"
+          mkdir -p "$TMP/ansible"
+          ln -s "$PWD/ansible/roles" "$TMP/ansible/roles"
+          cp ansible/site.yml ansible/verify.yml ansible/cleanup.yml "$TMP/ansible/"
+          ANSIBLE_ROLES_PATH="$PWD/ansible/roles" ansible-playbook --syntax-check -i "$TMP/inventory.yml" "$TMP/ansible/site.yml" "$TMP/ansible/verify.yml" "$TMP/ansible/cleanup.yml"
+          rm -rf "$TMP"
+
+      - name: Unit test PocketOps server and probe helpers
+        run: |
+          python - <<'PY'
+          import base64, hashlib, hmac, importlib.util, os, struct, time
+
+          def load_mod(name, path):
+              spec = importlib.util.spec_from_file_location(name, path)
+              mod = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              return mod
+
+          srv = load_mod("srv", "app/pocketops-server.py")
+          sec = base64.b32encode(os.urandom(20)).decode("ascii").rstrip("=")
+          key = base64.b32decode(sec + "=" * ((8 - len(sec) % 8) % 8), casefold=True)
+          msg = struct.pack(">Q", int(time.time()) // 30)
+          dig = hmac.new(key, msg, hashlib.sha1).digest()
+          pos = dig[-1] & 0x0F
+          code = f"{(struct.unpack('>I', dig[pos:pos+4])[0] & 0x7FFFFFFF) % 1000000:06d}"
+          assert srv.verify_totp(sec, code)
+          assert not srv.verify_totp(sec, "000000" if code != "000000" else "111111")
+
+          ck = srv.make_session_cookie("secret123", 60)
+          assert srv.verify_session_cookie(f"pocketops_session={ck}", "secret123")
+          assert not srv.verify_session_cookie(f"pocketops_session={ck}", "wrong")
+
+          sc = srv.effective_scope({
+              "edition": "free",
+              "nodes": [{"id": f"n{i}"} for i in range(5)],
+              "http_checks": [{"url": f"https://example.com/{i}"} for i in range(5)],
+          })
+          assert len(sc["nodes"]) == 3 and sc["nodes_truncated"] is True
+          assert len(sc["http_checks"]) == 3 and sc["http_truncated"] is True
+
+          bad_http = srv.check_http_endpoint({"name": "Bad", "url": "ftp://example.com"})
+          assert bad_http["ok"] is False
+
+          probe = load_mod("probe", "app/pocketops-probe.py")
+          cfg = {"allowed_restart_services": ["nginx", "ssh", "bad;cmd"]}
+          assert probe.is_service_restart_allowed("nginx", cfg) is True
+          assert probe.is_service_restart_allowed("ssh", cfg) is False
+          assert probe.is_service_restart_allowed("sshd", cfg) is False
+          assert probe.is_service_restart_allowed("bad;cmd", cfg) is False
+          print("POCKETOPS_UNIT_TESTS_OK")
+          PY

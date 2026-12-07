@@ -1,0 +1,100 @@
+---
+- name: Verify pocketops-probe on all managed nodes
+  hosts: nodes
+  become: true
+  tags: [nodes]
+  tasks:
+    - name: Verify fail2ban is active
+      ansible.builtin.command: systemctl is-active fail2ban
+      changed_when: false
+
+    - name: Verify pocketops-probe returns valid telemetry JSON
+      ansible.builtin.command: /usr/local/bin/pocketops-probe
+      register: probe_res
+      changed_when: false
+      failed_when: (probe_res.stdout | from_json).mem.pct is not defined
+
+    - name: Verify probe rejects forbidden ssh service restart
+      ansible.builtin.shell: SSH_ORIGINAL_COMMAND="restart-svc ssh" /usr/local/bin/pocketops-probe
+      register: ssh_rej
+      changed_when: false
+      failed_when: (ssh_rej.stdout | from_json).ok != false
+
+- name: Verify PocketOps HTTPS server, 2FA TOTP, TLS DoS protection, and fail2ban
+  hosts: pocketops_host
+  become: true
+  tags: [server]
+  tasks:
+    - name: Verify pocketops service is active
+      ansible.builtin.command: systemctl is-active pocketops
+      changed_when: false
+
+    - name: Verify pocketops fail2ban jail is active
+      ansible.builtin.command: fail2ban-client status pocketops
+      changed_when: false
+
+    - name: Verify security headers, localhost Basic auth, 2FA TOTP login, and non-blocking TLS handshake
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import base64, hashlib, hmac, json, socket, ssl, struct, time, urllib.error, urllib.request
+
+        with open("/etc/pocketops/config.json") as f:
+            cfg = json.load(f)
+
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        base = "https://127.0.0.1:{{ pocketops_port | default(9443) }}"
+
+        def req(path, method="GET", body=None, headers=None):
+            hdrs = dict(headers or {})
+            data = json.dumps(body).encode() if body is not None else None
+            if data is not None:
+                hdrs.setdefault("Content-Type", "application/json")
+            r = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(r, context=ctx, timeout=8) as resp:
+                    return resp.status, dict(resp.headers), resp.read().decode("utf-8", "replace")
+            except urllib.error.HTTPError as e:
+                return e.code, dict(e.headers), e.read().decode("utf-8", "replace")
+
+        st, hdrs, body = req("/")
+        assert st == 200
+        assert "Python" not in hdrs.get("Server", "")
+        assert hdrs.get("Strict-Transport-Security")
+        assert hdrs.get("X-Content-Type-Options") == "nosniff"
+        for node in cfg.get("nodes", []):
+            assert node["ip"] not in body
+
+        st403, _, _ = req("/api/status")
+        assert st403 == 403
+
+        ba = cfg["basic_auth"]
+        tok = base64.b64encode((ba["user"] + ":" + ba["password"]).encode()).decode()
+        st_ba, hdrs_ba, _ = req("/api/status", headers={"Authorization": "Basic " + tok})
+        assert st_ba == 200 and hdrs_ba.get("Cache-Control") == "no-store"
+
+        wa = cfg["web_auth"]
+        sec = wa["totp_secret"]
+        key = base64.b32decode(sec + "=" * ((8 - len(sec) % 8) % 8), casefold=True)
+        msg = struct.pack(">Q", int(time.time()) // 30)
+        dig = hmac.new(key, msg, hashlib.sha1).digest()
+        pos = dig[-1] & 0x0F
+        code = f"{(struct.unpack('>I', dig[pos:pos+4])[0] & 0x7FFFFFFF) % 1000000:06d}"
+        st_login, hdrs_login, _ = req("/api/login", method="POST", body={"password": wa["password"], "totp": code})
+        sc = hdrs_login.get("Set-Cookie", "")
+        assert st_login == 200 and "HttpOnly" in sc and "Secure" in sc and "SameSite=Strict" in sc
+        st_ck, _, _ = req("/api/status", headers={"Cookie": sc.split(";", 1)[0]})
+        assert st_ck == 200
+
+        idle = socket.create_connection(("127.0.0.1", int("{{ pocketops_port | default(9443) }}")), timeout=5)
+        t0 = time.monotonic()
+        st_dos, _, _ = req("/")
+        dt = time.monotonic() - t0
+        idle.close()
+        assert st_dos == 200 and dt < 2.0
+        print("POCKETOPS_VERIFY_OK")
+        PY
+      args:
+        executable: /bin/bash
+      changed_when: false

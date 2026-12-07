@@ -1,0 +1,14 @@
+---
+- name: Harden Linux nodes and install pocketops-probe
+  hosts: nodes
+  become: true
+  tags: [common, nodes]
+  roles:
+    - common
+
+- name: Deploy PocketOps server
+  hosts: pocketops_host
+  become: true
+  tags: [server]
+  roles:
+    - pocketops_server

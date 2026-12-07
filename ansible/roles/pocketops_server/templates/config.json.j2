@@ -1,0 +1,44 @@
+{% set po_host_id = hostvars[groups['pocketops_host'][0]]['node_id'] %}
+{
+  "edition": "{{ pocketops_edition | default('free') }}",
+  "listen_host": "0.0.0.0",
+  "listen_port": {{ pocketops_port | default(9443) }},
+  "poll_interval_sec": {{ pocketops_poll_interval_sec | default(60) }},
+  "retention_days": {{ pocketops_retention_days | default(3) }},
+  "telegram": {
+    "enabled": {{ 'true' if (telegram_enabled | default(false) | bool) else 'false' }},
+    "bot_token": "{{ telegram_bot_token | default('') }}",
+    "chat_id": "{{ telegram_chat_id | default('') }}",
+    "daily_summary_hour_utc": 6
+  },
+  "basic_auth": {
+    "enabled": true,
+    "user": "{{ pocketops_basic_auth_user | default('admin') }}",
+    "password": "{{ pocketops_basic_auth_password }}"
+  },
+  "web_auth": {
+    "enabled": true,
+    "password": "{{ pocketops_web_password }}",
+    "totp_secret": "{{ pocketops_totp_secret }}",
+    "session_secret": "{{ pocketops_session_secret }}",
+    "session_ttl_sec": 28800
+  },
+  "tls": {
+    "enabled": true,
+    "cert": "/etc/pocketops/tls/fullchain.pem",
+    "key": "/etc/pocketops/tls/privkey.pem"
+  },
+  "http_checks": {{ http_checks | default([]) | to_json }},
+  "nodes": [
+{% for h in groups['nodes'] %}{% set nd = hostvars[h] %}
+    {
+      "id": "{{ nd.node_id }}",
+      "name": "{{ nd.node_name }}",
+      "ip": "{{ nd.ansible_host }}",
+      "role": "{{ nd.node_role | default('Linux Server') }}",
+      "local": {{ 'true' if (nd.node_id == po_host_id) else 'false' }},
+      "watched_services": {{ nd.watched_services | default(['nginx', 'fail2ban']) | to_json }}
+    }{{ '' if loop.last else ',' }}
+{% endfor %}
+  ]
+}

@@ -1,0 +1,84 @@
+---
+- name: Remove PocketOps server, fail2ban jail, and TLS hooks
+  hosts: pocketops_host
+  become: true
+  tags: [cleanup, server]
+  tasks:
+    - name: Stop and disable pocketops service
+      ansible.builtin.systemd:
+        name: pocketops
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: Remove PocketOps server files and DB
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/pocketops.service
+        - /usr/local/bin/pocketops-server
+        - /etc/pocketops
+        - /var/lib/pocketops
+        - /etc/fail2ban/filter.d/pocketops.conf
+        - /etc/fail2ban/jail.d/pocketops.conf
+        - /etc/letsencrypt/renewal-hooks/deploy/pocketops-tls.sh
+
+    - name: Remove PocketOps UFW rules (keeping SSH untouched)
+      ansible.builtin.shell: |
+        set +e
+        ufw --force delete allow {{ pocketops_port | default(9443) }}/tcp >/dev/null 2>&1 || true
+        ufw --force delete allow 80/tcp >/dev/null 2>&1 || true
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Optionally purge Let's Encrypt certs if purge_certs is true
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/etc/letsencrypt/live/{{ pocketops_domain }}"
+        - "/etc/letsencrypt/archive/{{ pocketops_domain }}"
+        - "/etc/letsencrypt/renewal/{{ pocketops_domain }}.conf"
+      when:
+        - purge_certs | default(false) | bool
+        - pocketops_domain is defined
+
+- name: Remove PocketOps probe and restricted SSH key from all nodes (keeping user SSH keys safe)
+  hosts: nodes
+  become: true
+  tags: [cleanup, nodes]
+  tasks:
+    - name: Remove probe script, config, and temp files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /usr/local/bin/pocketops-probe
+        - /etc/pocketops-probe.json
+        - /run/pocketops_updates_cache.json
+        - /run/pocketops-upgrade.lock
+        - /var/log/pocketops-upgrade.log
+        - /etc/fail2ban/jail.d/sshd-pocketops.conf
+
+    - name: Remove only restricted pocketops SSH key from authorized_keys
+      ansible.builtin.lineinfile:
+        path: /root/.ssh/authorized_keys
+        regexp: 'command="/usr/local/bin/pocketops-probe"'
+        state: absent
+      failed_when: false
+
+    - name: Optionally remove SSH hardening drop-in if purge_ssh_hardening is true
+      ansible.builtin.file:
+        path: /etc/ssh/sshd_config.d/99-pocketops-hardening.conf
+        state: absent
+      when: purge_ssh_hardening | default(false) | bool
+
+    - name: Reload systemd and fail2ban
+      ansible.builtin.shell: |
+        systemctl daemon-reload || true
+        fail2ban-client reload || true
+      args:
+        executable: /bin/bash
+      changed_when: false

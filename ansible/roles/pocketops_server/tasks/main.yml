@@ -1,0 +1,175 @@
+---
+- name: Create pocketops system user
+  ansible.builtin.user:
+    name: pocketops
+    system: true
+    shell: /usr/sbin/nologin
+    home: /var/lib/pocketops
+    create_home: true
+
+- name: Create pocketops directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /etc/pocketops, owner: root, group: pocketops, mode: "0750" }
+    - { path: /etc/pocketops/tls, owner: root, group: pocketops, mode: "0750" }
+    - { path: /var/lib/pocketops, owner: pocketops, group: pocketops, mode: "0750" }
+    - { path: /var/lib/pocketops/.ssh, owner: pocketops, group: pocketops, mode: "0700" }
+
+- name: Install certbot and openssh-client on PocketOps host
+  ansible.builtin.apt:
+    name:
+      - certbot
+      - openssh-client
+    state: present
+
+- name: Allow port 80/tcp (ACME) and PocketOps HTTPS port in UFW
+  ansible.builtin.command: "ufw allow {{ item }}"
+  loop:
+    - "80/tcp comment 'ACME certbot'"
+    - "{{ pocketops_port | default(9443) }}/tcp comment 'pocketops-webapp'"
+  register: ufw_po
+  changed_when: "'Rule added' in ufw_po.stdout"
+
+- name: Check if Let's Encrypt certificate exists for pocketops_domain
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ pocketops_domain }}/fullchain.pem"
+  register: po_le_cert
+
+- name: Issue Let's Encrypt certificate for pocketops_domain
+  ansible.builtin.command: >
+    certbot certonly --standalone --non-interactive --agree-tos
+    --email {{ letsencrypt_email }} -d {{ pocketops_domain }}
+  when: not po_le_cert.stat.exists
+
+- name: Copy TLS certificate for pocketops user
+  ansible.builtin.copy:
+    src: "/etc/letsencrypt/live/{{ pocketops_domain }}/{{ item }}"
+    dest: "/etc/pocketops/tls/{{ item }}"
+    remote_src: true
+    owner: root
+    group: pocketops
+    mode: "0640"
+  loop:
+    - fullchain.pem
+    - privkey.pem
+  notify: Restart pocketops
+
+- name: Install certbot deploy hook for PocketOps TLS
+  ansible.builtin.copy:
+    dest: /etc/letsencrypt/renewal-hooks/deploy/pocketops-tls.sh
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      set -e
+      install -o root -g pocketops -m 640 "/etc/letsencrypt/live/{{ pocketops_domain }}/fullchain.pem" /etc/pocketops/tls/fullchain.pem
+      install -o root -g pocketops -m 640 "/etc/letsencrypt/live/{{ pocketops_domain }}/privkey.pem" /etc/pocketops/tls/privkey.pem
+      systemctl restart pocketops
+
+- name: Deploy PocketOps SSH private key
+  ansible.builtin.copy:
+    src: "{{ pocketops_ssh_privkey_path }}"
+    dest: /var/lib/pocketops/.ssh/id_ed25519
+    owner: pocketops
+    group: pocketops
+    mode: "0600"
+  when: pocketops_ssh_privkey_path is defined
+
+- name: Populate strict SSH known_hosts for all managed nodes
+  ansible.builtin.shell: |
+    set -euo pipefail
+    TMP=$(mktemp)
+    trap 'rm -f "$TMP"' EXIT
+    ssh-keyscan -T 5 -p {{ ansible_port | default(22) }} 127.0.0.1 {{ groups['nodes'] | map('extract', hostvars, 'ansible_host') | unique | join(' ') }} > "$TMP" 2>/dev/null
+    install -o pocketops -g pocketops -m 0600 "$TMP" /var/lib/pocketops/.ssh/known_hosts
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Deploy pocketops-server binary
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../app/pocketops-server.py"
+    dest: /usr/local/bin/pocketops-server
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart pocketops
+
+- name: Deploy PocketOps config.json
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: /etc/pocketops/config.json
+    owner: root
+    group: pocketops
+    mode: "0640"
+  notify: Restart pocketops
+
+- name: Install fail2ban filter for pocketops
+  ansible.builtin.template:
+    src: fail2ban_filter.conf.j2
+    dest: /etc/fail2ban/filter.d/pocketops.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload fail2ban
+
+- name: Install fail2ban jail for pocketops
+  ansible.builtin.template:
+    src: fail2ban_jail.conf.j2
+    dest: /etc/fail2ban/jail.d/pocketops.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload fail2ban
+
+- name: Install pocketops systemd service
+  ansible.builtin.template:
+    src: pocketops.service.j2
+    dest: /etc/systemd/system/pocketops.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart pocketops
+
+- name: Remove stale upgrade lock or cache files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /run/pocketops-upgrade.lock
+    - /run/pocketops_updates_cache.json
+
+- name: Reset PocketOps SQLite DB when reset_db is true
+  ansible.builtin.shell: |
+    systemctl stop pocketops 2>/dev/null || true
+    rm -f /var/lib/pocketops/pocketops.db
+  args:
+    executable: /bin/bash
+  when: reset_db | default(false) | bool
+  changed_when: true
+
+- name: Enable and start pocketops service
+  ansible.builtin.systemd:
+    name: pocketops
+    daemon_reload: true
+    enabled: true
+    state: started
+
+- name: Flush PocketOps handlers
+  ansible.builtin.meta: flush_handlers
+
+- name: Show PocketOps access & 2FA setup summary
+  ansible.builtin.debug:
+    msg:
+      - "PocketOps URL (Mini App & 2FA Web): https://{{ pocketops_domain }}:{{ pocketops_port | default(9443) }}/"
+      - "2FA Password: {{ pocketops_web_password }}"
+      - "2FA TOTP Secret (Base32): {{ pocketops_totp_secret }}"
+      - "otpauth URI: otpauth://totp/PocketOps:admin?secret={{ pocketops_totp_secret }}&issuer=PocketOps"

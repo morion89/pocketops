@@ -1,0 +1,61 @@
+# Example inventory for PocketOps (defaults to 3 servers and 3 HTTP/SSL checks).
+# Run ./deploy.sh (or ./wizard.py) to generate your own inventory.yml and secrets.yml.
+# All IPs below follow RFC 5737 documentation ranges.
+
+all:
+  vars:
+    ansible_user: root
+    ansible_port: 22
+    ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+
+    # PocketOps dashboard & Mini App settings
+    pocketops_edition: free
+    pocketops_domain: ops.example.com
+    pocketops_port: 9443
+    letsencrypt_email: admin@example.com
+    pocketops_retention_days: 3
+    pocketops_poll_interval_sec: 60
+    telegram_enabled: true
+
+    # HTTP & SSL checks (up to 3 by default)
+    http_checks:
+      - name: "Main Website"
+        url: "https://example.com"
+      - name: "Public API"
+        url: "https://api.example.com/health"
+
+  children:
+    nodes:
+      hosts:
+        app-1:
+          ansible_host: 203.0.113.10
+          node_id: app-1
+          node_name: "App Server"
+          node_role: "Web & API"
+          watched_services: ["nginx", "docker", "fail2ban"]
+          allowed_restart_services: ["nginx", "docker"]
+          docker_monitor: true
+
+        db-1:
+          ansible_host: 198.51.100.10
+          node_id: db-1
+          node_name: "Database Node"
+          node_role: "PostgreSQL & Redis"
+          watched_services: ["postgresql", "redis-server", "fail2ban"]
+          allowed_restart_services: ["postgresql", "redis-server"]
+          docker_monitor: false
+
+        edge-1:
+          ansible_host: 198.51.100.20
+          node_id: edge-1
+          node_name: "Control / Edge"
+          node_role: "Nginx + PocketOps"
+          watched_services: ["nginx", "fail2ban"]
+          allowed_restart_services: ["nginx"]
+          docker_monitor: true
+
+    pocketops_host:
+      hosts:
+        edge-1:
+          ansible_host: 198.51.100.20
+          node_id: edge-1

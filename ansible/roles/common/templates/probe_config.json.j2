@@ -1,0 +1,5 @@
+{
+  "watched_services": {{ watched_services | default(['nginx', 'fail2ban']) | to_json }},
+  "allowed_restart_services": {{ allowed_restart_services | default(['nginx']) | to_json }},
+  "docker_monitor": {{ 'true' if (docker_monitor | default(true) | bool) else 'false' }}
+}

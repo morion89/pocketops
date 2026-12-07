@@ -1,0 +1,103 @@
+---
+- name: Install base security and management packages
+  ansible.builtin.apt:
+    name:
+      - ufw
+      - fail2ban
+      - unattended-upgrades
+      - curl
+      - python3
+      - ca-certificates
+      - openssl
+      - sudo
+    state: present
+    update_cache: true
+    cache_valid_time: 1800
+
+- name: Deploy SSH daemon hardening drop-in
+  ansible.builtin.template:
+    src: sshd_hardening.conf.j2
+    dest: /etc/ssh/sshd_config.d/99-pocketops-hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "/usr/sbin/sshd -t -f /etc/ssh/sshd_config"
+  notify: Restart ssh
+
+- name: Configure fail2ban sshd jail
+  ansible.builtin.copy:
+    dest: /etc/fail2ban/jail.d/sshd-pocketops.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [sshd]
+      enabled = true
+      backend = systemd
+      maxretry = 3
+      findtime = 10m
+      bantime = 1h
+  notify: Restart fail2ban
+
+- name: Enable unattended-upgrades
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+
+- name: Set UFW default incoming deny policy
+  ansible.builtin.command: ufw default deny incoming
+  changed_when: false
+
+- name: Set UFW default outgoing allow policy
+  ansible.builtin.command: ufw default allow outgoing
+  changed_when: false
+
+- name: Allow SSH port in UFW
+  ansible.builtin.command: "ufw allow {{ ansible_port | default(22) }}/tcp comment 'SSH'"
+  register: ufw_ssh
+  changed_when: "'Rule added' in ufw_ssh.stdout"
+
+- name: Enable UFW
+  ansible.builtin.command: ufw --force enable
+  register: ufw_en
+  changed_when: "'Firewall is active' in ufw_en.stdout or 'Firewall started' in ufw_en.stdout"
+
+- name: Ensure fail2ban is enabled and running
+  ansible.builtin.systemd:
+    name: fail2ban
+    enabled: true
+    state: started
+
+- name: Deploy pocketops-probe script
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../app/pocketops-probe.py"
+    dest: /usr/local/bin/pocketops-probe
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy pocketops-probe allowlist config
+  ansible.builtin.template:
+    src: probe_config.json.j2
+    dest: /etc/pocketops-probe.json
+    owner: root
+    group: root
+    mode: "0640"
+
+- name: Authorize restricted pocketops SSH key for probe
+  ansible.builtin.lineinfile:
+    path: /root/.ssh/authorized_keys
+    create: true
+    owner: root
+    group: root
+    mode: "0600"
+    regexp: 'command="/usr/local/bin/pocketops-probe"'
+    line: "from=\"{{ pocketops_host_ip | default(hostvars[groups['pocketops_host'][0]]['ansible_host']) }},127.0.0.1\",command=\"/usr/local/bin/pocketops-probe\",restrict {{ pocketops_ssh_pubkey }}"
+  when:
+    - pocketops_ssh_pubkey is defined
+    - pocketops_ssh_pubkey | length > 0

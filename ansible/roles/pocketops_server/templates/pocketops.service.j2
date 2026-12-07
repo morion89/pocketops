@@ -1,0 +1,19 @@
+[Unit]
+Description=PocketOps Lightweight VPS Monitor & Action Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pocketops
+Group=pocketops
+ExecStart=/usr/bin/python3 /usr/local/bin/pocketops-server
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pocketops
+
+[Install]
+WantedBy=multi-user.target

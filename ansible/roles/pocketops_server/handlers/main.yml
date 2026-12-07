@@ -1,0 +1,14 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Restart pocketops
+  ansible.builtin.systemd:
+    name: pocketops
+    daemon_reload: true
+    state: restarted
+
+- name: Reload fail2ban
+  ansible.builtin.command: fail2ban-client reload
+  changed_when: false
